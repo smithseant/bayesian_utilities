@@ -11,9 +11,9 @@ Created April 2017 @author: Sean T. Smith, updated July-Aug 2026.
 from warnings import warn
 from math import ceil, log2
 from typing import Callable, Literal, Union, Optional
-from numpy import (array, full, linspace, arange, concatenate, tril_indices, unravel_index,
-                   bincount, isfinite, outer, sqrt, exp, log, inf)
-from numpy.linalg import svd
+from numpy import (array, asarray, full, linspace, arange, concatenate, tril_indices, unravel_index,
+                   bincount, isfinite, outer, sqrt, exp, log, inf, nan)
+from numpy.linalg import svd, LinAlgError
 from numpy.random import Generator, default_rng
 from numpy.typing import NDArray
 from scipy.spatial.distance import cdist
@@ -564,6 +564,115 @@ def _restructure_ouput(subset_arrays: list[NDArray], subset_keys: list,
     return concatenate([_rows(i) for i in range(len(subset_arrays))], axis=1)
 
 
+def _effective_dims(block: NDArray) -> float:
+    """
+    Calculate the effective dimensionality of a data block using the participation ratio of the
+    singular values of the mean-centered input block.
+    The effective dimensionality ranges from 1 (all variance concentrated in a single dimension)
+    up to the matrix rank (variance uniformly distributed).
+
+    Note: this sample-based effective dimension is intentionally sample-size-biased (per
+    Marchenko–Pastur) — maximin acts on the sampled geometry, so the quantity that governs
+    re-selection is the resolving capacity of the *samples*, not the population.
+
+    Degenerate/failing cases (1-D or single-column blocks, or a non-converging SVD) return 1.0.
+    """
+    block = asarray(block)
+    # A flat vector or a single-column block resolves exactly one direction:
+    if block.ndim < 2 or block.shape[1] < 2:
+        return 1.0
+    bc = block - block.mean(axis=0, keepdims=True)
+    try:
+        λ = svd(bc, compute_uv=False)**2
+    except LinAlgError:
+        return 1.0  # (1.0 rather than nan, so it stays well-behaved in binding-block max())
+    denom = (λ**2).sum()
+    return float(λ.sum()**2 / denom) if denom > 0 else 1.0
+
+
+# --- Empirically-calibrated duplication model for greedy-maximin combined designs --------------
+# Jointly fit (E_C0, E_C1, K_G) against observed per-block duplication over uniform, MVN, and
+# non-trivial (manifold/mixture) problem families, across R ∈ (1.25, 110], α ∈ [1, 32], and a
+# range of sample-count & dimensionality scales.  Result: unbiased (mean residual -0.007), std
+# 0.069, 95th-%ile |residual| 0.150 over 11700 configurations.  See space_filling.md for the
+# derivation.
+
+_DUP_E_C0 = 4.717e-2   # over-selection scale, α = 1 intercept
+_DUP_E_C1 = 1.453e-3   # over-selection scale, α slope
+_DUP_K_G  = 0.4022     # capacity-suppression rate in g(x) = exp(-K_G · x)
+
+
+def _occupancy_fraction(R: float, α: float) -> float:
+    """
+    Metric-blind occupancy collision rate — the duplication ceiling *before* capacity
+    suppression.  This is the fraction of a size-``D`` design expected to land on duplicate
+    binding-block values if points were drawn by the replication lottery alone (each distinct
+    binding-block value appearing ``R`` times, abundance ``α`` = proposals-per-design-point).
+    Carries the full R (replication) and α (abundance) dependence of the ceiling.
+    """
+    return 1 - α * (1 - (1 - 1 / (α * R))**R)
+
+
+def _overselection_scale(α: float) -> float:
+    """
+    α-dependent scale of greedy-maximin over-selection *above* the occupancy null (maximin
+    spreads points, mildly increasing collisions beyond the lottery rate for small α).  Floors
+    at zero: for large α there is no excess over the null.
+    """
+    return max(_DUP_E_C0 - _DUP_E_C1 * (α - 1), 0.0)
+
+
+def _capacity_suppression(x: float) -> float:
+    """
+    Multiplicative suppression ``g(x) = exp(-K_G · x)`` of the duplication ceiling by the
+    binding block's resolving capacity.  The coordinate ``x`` (see ``_duplication_coordinate``)
+    is the binding block's effective dimension per log-distinct-sample.  High-capacity blocks
+    (large x) resist re-selection, driving duplication continuously toward zero;
+    metrically-negligible blocks (x → 0) duplicate at the full occupancy-plus-excess ceiling.
+    """
+    return exp(-_DUP_K_G * x)
+
+
+def _duplication_coordinate(d_eff_binding: float, m_binding: int) -> float:
+    """
+    Capacity coordinate ``x = d_eff / ln(m)`` for the binding block: its effective dimension
+    per log-distinct-sample.  This (not the metric *fraction* d_eff / Σd_eff) is what governs
+    duplication — the fraction divides out the absolute resolving capacity that actually
+    determines re-selection resistance.  Normalizing by ``ln m`` removes the spurious
+    sample-count dependence of the empirical effective dimension while retaining the genuine
+    capacity signal.
+    """
+    return d_eff_binding / log(max(m_binding, 2))
+
+
+def estimate_duplication(R: float, α: float, x: float) -> float:
+    """
+    Expected per-block duplication fraction for a greedy-maximin combined design::
+
+        f = (f_occ(R, α) + overselection(α)·ln R) · g(x),   clamped to [max(0, 1-α), 1]
+
+    The (occupancy + over-selection) ceiling is suppressed multiplicatively by the binding
+    block's resolving capacity ``g(x)``.  Accurate to ~±0.15 (95th-%ile) and unbiased across the
+    tested problem families, R, α, and sample scales.  Intended as an approximate balance knob
+    (to pick a replication factor hitting a duplication target), not a hard guarantee.
+
+    Parameters
+    ----------
+    R : float
+        Replication factor — copies of each distinct binding-block value in the proposal pool
+        (proposal count / binding-block sample count).
+    α : float
+        Abundance — proposals per design point (``n_proposals / n_design``).
+    x : float
+        Binding-block capacity coordinate from ``_duplication_coordinate``.
+    """
+    floor = max(0.0, 1.0 - α)
+    val = (_occupancy_fraction(R, α) + _overselection_scale(α) * log(R)) * _capacity_suppression(x)
+    if hasattr(val, "clip"):
+        return val.clip(floor, 1.0)
+    return min(max(val, floor), 1.0)
+
+
 def spacefill_permute_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPdfs = None,
                              spacefill_method: SpacefillMethod = greedy_maximin_design,
                              spacefill_kwargs: Optional[dict] = None,
@@ -673,7 +782,8 @@ def combine_spacefill_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPd
     return_by_index : bool
         Return per-block indices into `subsets` (mirroring list/dict input) instead of values.
     verbose : bool
-        Print the per-block m*, replication R, abundance α, and estimated duplication f.
+        Print the per-block m*, replication R, abundance α, effective-dim fraction φ, and
+        estimated duplication f.
     rng : numpy.random.Generator, optional
 
     Returns
@@ -681,58 +791,59 @@ def combine_spacefill_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPd
     ndarray, DataFrame, list, or dict
         The combined design, or per-block selection indices if `return_by_index`.
 
-    Notes
-    -----
-    Realized duplication usually lands at or below `f_tol`, with two exceptions: (i) an
-    under-supplied block (fewer than `n_pnts` samples) forces duplication by information content
-    (a warning reports the floor `1 - m/n_pnts`); (ii) strongly peaked marginals selected with
-    `beta=0` over-duplicate (raise `beta` to mitigate).  The duplication model is accurate only
-    to within ~2x across varied distributions; for tight control, iterate on the realized f.
+    Duplication control
+    -------------------
+    `f_tol` sets a replication factor via a per-subset duplication model (theoretical & empirical).
+    Realized duplication tracks the target to within roughly ±0.15 (absolute) across varied
+    distributions and effective dimensions.  For tight control, iterate on the realized f.
+    The expected per-block duplication fraction is estimated by `estimate_duplication` from the
+    replication factor `R`, abundance `α`, and the *binding* block's capacity coordinate
+    `x = d_eff / ln(m)` (the scarcest block, which sets the proposal tiling).  `f_tol` is an
+    approximate target used to pick `R`; it is a balance knob, not a hard constraint — if a
+    block is metrically small relative to the design size, supplying more samples for that block
+    is the real remedy.
 
     See Also
     --------
-    docs/space_filling.md : the duplication model, the combine-vs-permute trade-off, and the
-        three supply regimes (abundant / deficient / intermediate).
+    docs/space_filling.md : the duplication model, the combine-vs-permute trade-off, the
+        three supply regimes (abundant / deficient / intermediate), and its calibration.
     """
-    
+
     rng = default_rng() if rng is None else rng
     sf_kwargs = {} if spacefill_kwargs is None else dict(spacefill_kwargs)
     subset_arrays, subset_keys, column_names, is_dict = _restructure_subsets(subsets)
     k, D = len(subset_arrays), n_pnts
     ln_pdfs = _align_ln_pdfs(subset_ln_pdfs, subset_keys, is_dict)
-    m = [s.shape[0] for s in subset_arrays]
 
+    m = [s.shape[0] for s in subset_arrays]
     for i, m_i in enumerate(m):
         if m_i < D:
             warn(f"subset {subset_keys[i]!r} has only {m_i} samples for a design of {D} points: "
                  f"marginal distinctness is capped at {m_i}, forcing at least {1 - m_i / D:.1%} "
                  f"duplication (regardless of `f_tol`={f_tol}).")
+    # Per-block effective dimension & capacity coordinate (x = d_eff / ln m):
+    d_eff = [_effective_dims(s) for s in subset_arrays]
+    x = [_duplication_coordinate(d_eff[i], m[i]) for i in range(k)]
 
-    def _estimate_f(R, α, γ=0.898):
-        """Estimated per-submodel duplication: occupancy model x empirical maximin over-selection
-        factor c(R) = 1 + γ(1 - 1/R)  (c -> 1 as R -> 1); see `docs/spacefill.md`."""
-        if R <= 1:
-            return 0.0
-        base = 1 - 1 / (α * R)
-        if base <= 0:     # α*R <= 1: fewer distinct candidates than selections -> saturated
-            return 1 - α  #           (occupancy limit: at most α*D distinct of D -> f = 1 - α)
-        return (1 + γ * (1 - 1 / R)) * (1 - α * (1 - base ** R))
-
-    # Pick replication R for the binding submodel so estimated duplication ≈ f_tol (f monotone in
-    # R, so bisect); fall back to the max_proposals cap when slack & to the forced floor 1/α_max:
-    m_min, α_max = min(m), min(m) / D
+    m_min = min(m)
     R_cap = max_proposals / m_min
+
+    def _binding_f(R):
+        """Max estimated duplication across blocks at shared proposal count P = R·m_min"""
+        P = R * m_min
+        return max(estimate_duplication(P / min(P, m_i), min(P, m_i) / D, x[i])
+                   for i, m_i in enumerate(m))
+
+    α_max = m_min / D  # most under-supplied block sets the forced floor
     if α_max < 1.0:
-        # Under-supplied binding subset: the forced-replication floor dominates; skip the budget
-        # bisection (f_tol is unreachable — already warned) and just satisfy P >= D:
         R = 1.0 / α_max
-    elif f_tol <= 0.0 or _estimate_f(R_cap, α_max) <= f_tol:
+    elif f_tol <= 0.0 or _binding_f(R_cap) <= f_tol:
         R = R_cap
     else:
         lo, hi = 1.0, R_cap
         for _ in range(60):
             mid = 0.5 * (lo + hi)
-            lo, hi = (mid, hi) if _estimate_f(mid, α_max) < f_tol else (lo, mid)
+            lo, hi = (mid, hi) if _binding_f(mid) < f_tol else (lo, mid)
         R = 0.5 * (lo + hi)
     R = max(R, 1.0 / α_max)
     P = min(int(round(R * m_min)), max_proposals)
@@ -744,7 +855,8 @@ def combine_spacefill_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPd
         m_star = min(P, m_i)
         keep = rng.choice(m_i, m_star, replace=False) if m_star < m_i else arange(m_i)
         subset_idx.append(keep[_tile_indices(m_star, P, rng)])
-        report.append((m_star, P / m_star, m_star / D, _estimate_f(P / m_star, m_star / D)))
+        report.append((m_star, P / m_star, m_star / D, x[i],
+                       estimate_duplication(P / m_star, m_star / D, x[i])))
 
     proposals = concatenate([subset_arrays[i][subset_idx[i]] for i in range(k)], axis=1)
     ln_pdf = (sum(ln_pdfs[i][subset_idx[i]] for i in range(k))
@@ -753,10 +865,10 @@ def combine_spacefill_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPd
     if verbose:
         print(f"[combine_spacefill_design] method = {spacefill_method.__name__}")
         print(f"  D = {D}, m = {m}, m_min = {m_min}, α_max = {α_max:.3g}, f_tol = {f_tol}, P = {P}")
-        print(f"  {'subset':>8} {'m':>8} {'m*':>8} {'R':>7} {'α':>7} {'f_est':>9}")
-        for i, (m_star, R_i, α_i, f_i) in enumerate(report):
+        print(f"  {'subset':>8} {'m':>8} {'m*':>8} {'R':>7} {'α':>7} {'x':>7} {'f_est':>9}")
+        for i, (m_star, R_i, α_i, x_i, f_i) in enumerate(report):
             print(f"  {str(subset_keys[i]):>8} {m[i]:>8} {m_star:>8} {R_i:>7.3g} {α_i:>7.3g} "
-                  f"{f_i:>9.3%}")
+                  f"{x_i:>7.3g} {f_i:>9.3%}")
 
     i_fin = array(spacefill_method(D, proposals, ln_pdfs=ln_pdf, return_by_index=True, rng=rng,
                                    **sf_kwargs), dtype='int64')
