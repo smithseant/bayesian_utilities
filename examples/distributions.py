@@ -17,7 +17,7 @@ def uniform_randshape(n_samples, n_dims=2, std=True, degeneracy=0, rng=None):
         m = rng.standard_normal(n_dims)
         # widths...
         w = rng.exponential(scale=1, size=n_dims)
-    w[rng.choice(n_dims, degeneracy)] = 0
+    w[rng.choice(n_dims, size=degeneracy, replace=False)] = 0
     # samples & log probabilities...
     Ys = w * (rng.random((n_samples, n_dims)) - 0.5) + m
     lnPs = full(n_samples, 1.0)
