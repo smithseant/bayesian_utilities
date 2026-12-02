@@ -1,12 +1,13 @@
 import pytest
 
-from numpy import array, full, concatenate, floor, isclose, log, unique, arange
+from numpy import array, full, concatenate, floor, isclose, log, unique, arange, bincount
 from numpy.random import default_rng
 import pandas as pd
 
 from bayesian_utilities.space_filling import (lhs_design, sobol_design,
                                               greedy_maximin_design, support_points_design,
-                                              spacefill_permute_design, combine_spacefill_design)
+                                              ind_rand_design, spacefill_permute_design,
+                                              combine_spacefill_design, _tile_indices)
 
 
 # Generative space-filling designs on a unit box:
@@ -140,6 +141,147 @@ def _per_subset_distinct(design_arr, dims):
         counts.append(len(unique(design_arr[:, col:col + d], axis=0)))
         col += d
     return counts
+
+
+# ...for: _tile_indices & ind_rand_design
+
+@pytest.mark.parametrize("size, n_out", [(5, 5), (5, 12), (5, 20), (1, 4), (7, 3)])
+def test_tile_indices_balanced_and_in_range(size, n_out):
+    q, r = divmod(n_out, size)
+    for seed in range(20):
+        idx = _tile_indices(size, n_out, default_rng(seed))
+        assert len(idx) == n_out and idx.min() >= 0 and idx.max() < size
+        counts = bincount(idx, minlength=size)
+        assert set(counts) <= {q, q + 1}           # each value used q or q+1 times...
+        assert (counts == q + 1).sum() == r        # ...with exactly r getting the extra copy
+
+
+def test_tile_indices_is_unordered():
+    """The closing shuffle means full passes are not left in sequential chunk order."""
+    idx = _tile_indices(50, 50, default_rng(45))
+    assert not (idx == arange(50)).all()
+    assert sorted(idx) == list(range(50))
+
+
+def test_ind_rand_shape_and_zero_duplication_when_supplied():
+    D, dims = 100, [4, 6, 3]
+    subsets = _make_subsets([2000, 3000, 1500], dims)
+    design = ind_rand_design(D, subsets, rng=default_rng(45))
+    assert design.shape == (D, sum(dims))
+    # abundant blocks are drawn without replacement -> all distinct:
+    assert _per_subset_distinct(design, dims) == [D, D, D]
+
+
+def test_ind_rand_return_by_index_list_rebuilds_design():
+    D, dims = 80, [5, 5]
+    subsets = _make_subsets([1000, 1000], dims)
+    idx = ind_rand_design(D, subsets, return_by_index=True, rng=default_rng(45))
+    assert isinstance(idx, list) and len(idx) == 2
+    assert all(len(ix) == D and ix.max() < sub.shape[0] for ix, sub in zip(idx, subsets))
+    design = ind_rand_design(D, subsets, rng=default_rng(45))
+    rebuilt = concatenate([subsets[i][idx[i]] for i in range(2)], axis=1)
+    assert isclose(rebuilt, design).all()
+
+
+def test_ind_rand_dict_return_by_index_is_dict():
+    subsets = {"p": default_rng(52).random((600, 2)), "q": default_rng(53).random((600, 2))}
+    idx = ind_rand_design(50, subsets, return_by_index=True, rng=default_rng(45))
+    assert isinstance(idx, dict) and set(idx) == {"p", "q"}
+    assert all(len(v) == 50 for v in idx.values())
+
+
+def test_ind_rand_dict_of_ndarrays_values_are_combined_ndarray():
+    subsets = {"p": default_rng(52).random((600, 2)), "q": default_rng(53).random((600, 3))}
+    design = ind_rand_design(50, subsets, rng=default_rng(45))
+    assert not isinstance(design, pd.DataFrame) and design.shape == (50, 5)
+
+
+def test_ind_rand_dict_input_dataframe_output():
+    rng = default_rng(51)
+    subsets = {"alpha": pd.DataFrame(rng.random((800, 3)), columns=["a", "b", "c"]),
+               "beta":  pd.DataFrame(rng.random((900, 2)), columns=["x", "y"])}
+    design = ind_rand_design(60, subsets, rng=default_rng(45))
+    assert isinstance(design, pd.DataFrame) and len(design) == 60
+    assert list(design.columns) == [("alpha", "a"), ("alpha", "b"), ("alpha", "c"),
+                                     ("beta", "x"), ("beta", "y")]
+
+
+def test_ind_rand_list_with_dataframe_has_positional_keys():
+    rng = default_rng(59)
+    subsets = [rng.random((300, 2)), pd.DataFrame(rng.random((300, 3)), columns=["a", "b", "c"])]
+    design = ind_rand_design(70, subsets, rng=default_rng(45))
+    assert isinstance(design, pd.DataFrame) and len(design) == 70
+    assert design.columns[0][0] == 0 and design.columns[-1] == (1, "c")
+
+
+def test_ind_rand_subset_sizes_list_returns_indices():
+    idx = ind_rand_design(40, subset_sizes=[100, 60], rng=default_rng(45))
+    assert isinstance(idx, list) and len(idx) == 2
+    assert all(len(ix) == 40 for ix in idx)
+    assert idx[0].max() < 100 and idx[1].max() < 60
+
+
+def test_ind_rand_subset_sizes_dict_returns_dict():
+    idx = ind_rand_design(40, subset_sizes={"a": 100, "b": 60}, rng=default_rng(45))
+    assert isinstance(idx, dict) and list(idx) == ["a", "b"]
+    assert idx["a"].max() < 100 and idx["b"].max() < 60
+
+
+def test_ind_rand_subset_sizes_matches_subsets_indices():
+    """Selection depends only on sizes, so the same rng gives identical indices either way."""
+    subsets = _make_subsets([100, 60], [2, 2])
+    from_sizes = ind_rand_design(40, subset_sizes=[100, 60], rng=default_rng(45))
+    from_subsets = ind_rand_design(40, subsets, return_by_index=True, rng=default_rng(45))
+    assert all((a == b).all() for a, b in zip(from_sizes, from_subsets))
+
+
+def test_ind_rand_requires_exactly_one_of_subsets_or_sizes():
+    subsets = _make_subsets([100], [2])
+    with pytest.raises(ValueError, match="exactly one"):
+        ind_rand_design(10, rng=default_rng(45))
+    with pytest.raises(ValueError, match="exactly one"):
+        ind_rand_design(10, subsets, subset_sizes=[100], rng=default_rng(45))
+
+
+def test_ind_rand_nonpositive_size_raises():
+    with pytest.raises(ValueError, match="positive size"):
+        ind_rand_design(10, subset_sizes={"a": 0, "b": 50}, rng=default_rng(45))
+
+
+def test_ind_rand_undersupplied_warns_names_key_and_balances():
+    D = 200
+    with pytest.warns(UserWarning, match="'b' has only 120"):
+        idx = ind_rand_design(D, subset_sizes={"a": 2000, "b": 120}, rng=default_rng(45))
+    assert len(unique(idx["a"])) == D                 # well-supplied: all distinct
+    assert len(unique(idx["b"])) == 120               # under-supplied: every sample used
+    assert set(bincount(idx["b"])) == {1, 2}          # ...balanced to 1 or 2 times each
+
+
+def test_ind_rand_fixed_is_ignored():
+    subsets = _make_subsets([300, 300], [2, 2])
+    plain = ind_rand_design(50, subsets, rng=default_rng(45))
+    with_fixed = ind_rand_design(50, subsets, fixed=full((5, 4), 0.5), rng=default_rng(45))
+    assert with_fixed.shape == plain.shape and isclose(with_fixed, plain).all()
+
+
+def test_ind_rand_seed_reproducible():
+    subsets = _make_subsets([300, 300], [2, 2])
+    a = ind_rand_design(50, subsets, rng=default_rng(7))
+    b = ind_rand_design(50, subsets, rng=default_rng(7))
+    assert isclose(a, b).all()
+
+
+def test_ind_rand_tiled_blocks_do_not_align_repeats():
+    """Two equally under-supplied blocks: shuffling keeps duplicate *rows* near the
+    independent-pairing level rather than the chunk-aligned (higher) level.  For sizes [5, 5]
+    and D = 10 the aligned level is ~0.099 and the shuffled level ~0.056."""
+    rng = default_rng(45)
+    fracs = []
+    with pytest.warns(UserWarning):
+        for _ in range(3000):
+            i0, i1 = ind_rand_design(10, subset_sizes=[5, 5], rng=rng)
+            fracs.append(1 - len(set(zip(i0.tolist(), i1.tolist()))) / 10)
+    assert sum(fracs) / len(fracs) < 0.075
 
 
 # ...for: spacefill_permute_design
