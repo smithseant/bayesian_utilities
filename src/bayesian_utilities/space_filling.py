@@ -497,14 +497,22 @@ def support_points_design(n_pnts: int, proposals: NDArray, ln_pdfs: Optional[NDA
 # Combine independent groups of sampled parameters & space-fill by sub-sampling:
 
 def _tile_indices(size: int, n_out: int, rng: Generator) -> NDArray:
-    """Draw indices of length `n_out`, by repeatedly permuting [0, size) (sampling w/o repl.)."""
+    """
+    Draw `n_out` indices into [0, size) in random order, each value appearing a balanced number of
+    times (sampling w/o replacement within each pass).  The closing shuffle unorders the tiled
+    passes so that, when several tiled blocks are aligned into a combined design, their repeats do
+    not coincide (which would otherwise inflate the count of duplicate combined rows).
+    """
     out = full(n_out, 0, dtype='int64')
     filled = 0
     while filled < n_out:
-        perm = rng.permutation(size)
         take = min(size, n_out - filled)
-        out[filled:filled + take] = perm[:take]
+        # A full pass places every value once (its order is immaterial — the closing shuffle sets
+        # the final order); only the last, partial pass needs a uniformly random subset.
+        out[filled:filled + take] = (arange(size) if take == size
+                                     else rng.choice(size, take, replace=False))
         filled += take
+    rng.shuffle(out)
     return out
 
 
@@ -673,6 +681,93 @@ def estimate_duplication(R: float, α: float, x: float) -> float:
     return min(max(val, floor), 1.0)
 
 
+def ind_rand_design(n_pnts: int, subsets: Optional[Subsets] = None,
+                    subset_sizes: Optional[list] = None,
+                    fixed: Optional[Union[NDArray, pd.DataFrame]] = None,
+                    return_by_index: bool = False, rng: Optional[Generator] = None
+                    ) -> Union[NDArray, pd.DataFrame, list, dict]:
+    """
+    Combine independent `subsets` (separately-sampled parameter blocks) into one `n_pnts`-point
+    design by independently drawing a uniformly random index sequence for each block.
+
+    The cheapest of the 'combine independent groups' methods and a baseline for the space-filling
+    variants: it shares their call signature but does no space-filling, so each block's marginal
+    is a plain random re-sample and the blocks are paired at random.  Because the selection depends
+    only on the number of samples per block (not their values), the blocks may be given directly
+    as `subsets`, or abstractly as `subset_sizes` (which then returns indices only).
+
+    Parameters
+    ----------
+    n_pnts : int
+        Size of the combined design.
+    subsets : list or dict of (ndarray or DataFrame), optional
+        The independent sample blocks.  A dict labels the output by its keys; DataFrame items make
+        the output a DataFrame (with MultiIndex columns if keyed).  Provide this or `subset_sizes`.
+    subset_sizes : list or dict of int, optional
+        Per-block sample counts, supplied in place of `subsets` when only the index assignment is
+        wanted; supplying it implies `return_by_index=True`.  A dict labels the output by its
+        keys.  Provide this or `subsets`.
+    fixed : ndarray or DataFrame, optional
+        Accepted for call-signature parity with the space-filling combine methods (which forward
+        `fixed` to `spacefill_method` to space-fill around pre-existing points).  A purely random
+        selection cannot space-fill around anything, so here `fixed` has no effect and is ignored.
+    return_by_index : bool
+        Return per-block indices into `subsets` instead of values; the container mirrors the input
+        (a list gives a list, a dict gives a dict keyed alike).  With `return_by_index=False` the
+        output is always the single combined design (see Returns).
+    rng : numpy.random.Generator, optional
+
+    Returns
+    -------
+    ndarray, DataFrame, list, or dict
+        With `return_by_index=False`: the one combined design, with row `i` pairing one sample
+        from each block.  An ndarray if every block is an ndarray; if any block is a DataFrame, a
+        DataFrame with MultiIndex columns `(key, column)`, where `key` is the dict key or, for list
+        input, the block position `0, 1, ...`  (`design[key]` recovers a block).  With
+        `return_by_index=True`: per-block selection indices, as a list or dict mirroring `subsets`
+        (or `subset_sizes`, which always gives this form).
+
+    Warns
+    -----
+    An under-supplied block (fewer than `n_pnts` samples) is tiled up, forcing duplication; the
+    floor `1 - m/n_pnts` is reported.
+
+    See Also
+    --------
+    docs/space_filling.md : the combine-vs-permute trade-off and which to use.
+    """
+
+    rng = default_rng() if rng is None else rng
+    # `fixed` is accepted only for parity with the space-filling combine methods (which forward it
+    # to `spacefill_method` to bias the selection toward spacing around pre-existing points); a
+    # purely random, value-independent draw has no selection to bias, so `fixed` is ignored here.
+    if (subsets is None) == (subset_sizes is None):
+        raise ValueError("provide exactly one of `subsets` or `subset_sizes`")
+
+    if subset_sizes is not None:
+        # Sizes-only mode: no values are available, so only the index assignment can be returned.
+        is_dict = isinstance(subset_sizes, dict)
+        subset_keys = list(subset_sizes) if is_dict else list(range(len(subset_sizes)))
+        sizes = [int(s) for s in (subset_sizes.values() if is_dict else subset_sizes)]
+        return_by_index = True
+    else:
+        subset_arrays, subset_keys, column_names, is_dict = _restructure_subsets(subsets)
+        sizes = [subset.shape[0] for subset in subset_arrays]
+
+    subset_idx = []
+    for key, m_i in zip(subset_keys, sizes):
+        if m_i < 1:
+            raise ValueError(f"subset {key!r} must have a positive size (got {m_i})")
+        if m_i < n_pnts:
+            warn(f"subset {key!r} has only {m_i} samples for a design of {n_pnts} points: "
+                 f"forcing at least {1 - m_i / n_pnts:.1%} duplication.")
+        subset_idx.append(_tile_indices(m_i, n_pnts, rng))  # already unordered
+
+    if return_by_index:
+        return dict(zip(subset_keys, subset_idx)) if is_dict else subset_idx
+    return _restructure_ouput(subset_arrays, subset_keys, column_names, is_dict, subset_idx)
+
+
 def spacefill_permute_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPdfs = None,
                              spacefill_method: SpacefillMethod = greedy_maximin_design,
                              spacefill_kwargs: Optional[dict] = None,
@@ -703,13 +798,19 @@ def spacefill_permute_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPd
     spacefill_kwargs : dict, optional
         Options forwarded to `spacefill_method` (e.g. `scale`, `beta`, `stoch_frac`).
     return_by_index : bool
-        Return per-block indices into `subsets` (mirroring list/dict input) instead of values.
+        Return per-block indices into `subsets` instead of values; the container mirrors the input
+        (a list gives a list, a dict gives a dict keyed alike).  With `return_by_index=False` the
+        output is always the single combined design (see Returns).
     rng : numpy.random.Generator, optional
 
     Returns
     -------
     ndarray, DataFrame, list, or dict
-        The combined design, or per-block selection indices if `return_by_index`.
+        With `return_by_index=False`: the one combined design, with row `i` pairing one sample
+        from each block.  An ndarray if every block is an ndarray; if any block is a DataFrame, a
+        DataFrame with MultiIndex columns `(key, column)`, where `key` is the dict key or, for list
+        input, the block position `0, 1, ...`  (`design[key]` recovers a block).  With
+        `return_by_index=True`: per-block selection indices, as a list or dict mirroring `subsets`.
 
     Warns
     -----
@@ -737,7 +838,7 @@ def spacefill_permute_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPd
         else:
             warn(f"subset {subset_keys[i]!r} has only {m_i} samples for a design of {D} points: "
                  f"forcing at least {1 - m_i / D:.1%} duplication.")
-            idx = _tile_indices(m_i, D, rng)  # under-supplied: tile up (reshuffled)
+            idx = _tile_indices(m_i, D, rng)  # under-supplied: tile up (already unordered)
         subset_idx.append(idx)
 
     if return_by_index:
@@ -780,7 +881,9 @@ def combine_spacefill_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPd
     spacefill_kwargs : dict, optional
         Options forwarded to `spacefill_method` (e.g. `scale`, `beta`, `stoch_frac`).
     return_by_index : bool
-        Return per-block indices into `subsets` (mirroring list/dict input) instead of values.
+        Return per-block indices into `subsets` instead of values; the container mirrors the input
+        (a list gives a list, a dict gives a dict keyed alike).  With `return_by_index=False` the
+        output is always the single combined design (see Returns).
     verbose : bool
         Print the per-block m*, replication R, abundance α, effective-dim fraction φ, and
         estimated duplication f.
@@ -789,7 +892,11 @@ def combine_spacefill_design(n_pnts: int, subsets: Subsets, subset_ln_pdfs: LnPd
     Returns
     -------
     ndarray, DataFrame, list, or dict
-        The combined design, or per-block selection indices if `return_by_index`.
+        With `return_by_index=False`: the one combined design, with row `i` pairing one sample
+        from each block.  An ndarray if every block is an ndarray; if any block is a DataFrame, a
+        DataFrame with MultiIndex columns `(key, column)`, where `key` is the dict key or, for list
+        input, the block position `0, 1, ...`  (`design[key]` recovers a block).  With
+        `return_by_index=True`: per-block selection indices, as a list or dict mirroring `subsets`.
 
     Duplication control
     -------------------
